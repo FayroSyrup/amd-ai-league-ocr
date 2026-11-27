@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Model/data caches
+.cache/
+.huggingface/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Local inputs/outputs
+input/
+output/
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+!tests/samples/**
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

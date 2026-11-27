@@ -1,0 +1,7 @@
+# Install into the mandated ROCm PyTorch 2.13.0 / Python 3.14 container.
+# Do not add torch/torchvision here: the official base image supplies PyTorch.
+# Qwen3-VL is supported by current Transformers; confirm the selected version
+# against the exact challenge image before freezing the final dependency lock.
+transformers>=5.0.0
+accelerate>=1.0.0
+safetensors>=0.4.5
