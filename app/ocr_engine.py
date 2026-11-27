@@ -1,23 +1,29 @@
 """Qwen3-VL OCR adapter for AMD ROCm/PyTorch inference.
 
-The model is initialized once by worker.py. This module intentionally imports
-PyTorch and Transformers lazily so local Windows contract tests do not need a
-GPU runtime or multi-gigabyte model dependencies.
+The model is initialized once by worker.py. Imports for PyTorch and
+Transformers are lazy so local Windows contract tests do not need a GPU runtime
+or multi-gigabyte model dependencies.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+import time
 from io import BytesIO
 from typing import Protocol
 
 from PIL import Image
 
-
 OCR_INSTRUCTION = """Read and transcribe the visible text in this image for an OCR benchmark.
 Return ONLY the transcription. Do not explain, summarize, label, translate, or
 add markdown, quotation marks, confidence commentary, or text not present.
+
+Examples of the required transcription convention:
+- A US plate showing CALIFORNIA above 7ABC123 -> 7ABC123
+- A Beijing plate showing 京 A·12345 -> 京 A·12345
+- A three-line sign showing ROAD / WORK / AHEAD -> ROAD WORK AHEAD
+- A sign showing SPEED / LIMIT / 65 -> SPEED LIMIT 65
 
 Transcription rules:
 - US vehicle license plate: return only the registration characters. Exclude
@@ -39,11 +45,26 @@ class OCREngine(Protocol):
 
 
 def image_to_data_url(image: Image.Image) -> str:
-    """Encode a PIL image as a PNG data URL understood by Qwen3-VL."""
+    """Encode a PIL image as a local PNG data URL for the Qwen chat template."""
     buffer = BytesIO()
     image.convert("RGB").save(buffer, format="PNG", optimize=True)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def build_ocr_messages(image: Image.Image) -> list[dict[str, object]]:
+    """Build a Qwen3-VL-compatible message with a local data URL."""
+    if not isinstance(image, Image.Image):
+        raise TypeError("build_ocr_messages() expects a PIL.Image.Image")
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "url": image_to_data_url(image)},
+                {"type": "text", "text": OCR_INSTRUCTION},
+            ],
+        }
+    ]
 
 
 def clean_model_transcription(raw: str) -> str:
@@ -85,9 +106,14 @@ class Qwen3VLEngine:
         if not 1 <= self.max_new_tokens <= 256:
             raise ValueError("OCR_MAX_NEW_TOKENS must be between 1 and 256")
 
+        self.min_pixels = int(os.getenv("OCR_MIN_PIXELS", str(224 * 224)))
+        self.max_pixels = int(os.getenv("OCR_MAX_PIXELS", str(1024 * 1024)))
+        if self.min_pixels <= 0 or self.max_pixels < self.min_pixels:
+            raise ValueError("OCR pixel limits must be positive and max >= min")
+
         try:
             import torch
-            from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+            from transformers import AutoModelForMultimodalLM, AutoProcessor
         except ImportError as exc:
             raise RuntimeError(
                 "Missing inference dependencies. Install /app/requirements.txt "
@@ -106,15 +132,14 @@ class Qwen3VLEngine:
         supports_bfloat16 = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
         model_dtype = torch.bfloat16 if supports_bfloat16 else torch.float16
 
-        # Cap visual tokens to keep memory and per-image latency predictable.
-        # 1024*1024 is a starting point; the cap must be benchmarked on the
-        # actual 48-GiB competition GPU before final submission.
-        self.processor = AutoProcessor.from_pretrained(
-            self.model_id,
-            min_pixels=224 * 224,
-            max_pixels=1024 * 1024,
-        )
-        self.model = Qwen3VLForConditionalGeneration.from_pretrained(
+        self.processor = AutoProcessor.from_pretrained(self.model_id)
+        image_processor = getattr(self.processor, "image_processor", None)
+        if image_processor is None:
+            raise RuntimeError("Qwen3-VL processor does not expose an image_processor")
+        image_processor.min_pixels = self.min_pixels
+        image_processor.max_pixels = self.max_pixels
+
+        self.model = AutoModelForMultimodalLM.from_pretrained(
             self.model_id,
             torch_dtype=model_dtype,
             device_map="auto",
@@ -124,38 +149,29 @@ class Qwen3VLEngine:
         self.model.eval()
         print(
             f"[ocr] Loaded {self.model_id} on {self.device_name}; "
-            f"HIP={torch.version.hip}; dtype={model_dtype}",
+            f"HIP={torch.version.hip}; dtype={model_dtype}; "
+            f"pixels={self.min_pixels}..{self.max_pixels}",
             flush=True,
         )
 
-    def recognize(self, image: Image.Image) -> str:
+    def _generate(self, image: Image.Image, max_new_tokens: int) -> str:
         if not isinstance(image, Image.Image):
             raise TypeError("recognize() expects a PIL.Image.Image")
 
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": image_to_data_url(image)},
-                    {"type": "text", "text": OCR_INSTRUCTION},
-                ],
-            }
-        ]
         inputs = self.processor.apply_chat_template(
-            messages,
+            build_ocr_messages(image),
             tokenize=True,
             add_generation_prompt=True,
             return_dict=True,
             return_tensors="pt",
         )
-        # Qwen3-VL examples omit token_type_ids before generation.
-        inputs.pop("token_type_ids", None)
+        # Preserve the full BatchFeature returned by the official model processor.
         inputs = inputs.to(self.model.device)
 
         with self.torch.inference_mode():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=self.max_new_tokens,
+                max_new_tokens=max_new_tokens,
                 do_sample=False,
                 use_cache=True,
             )
@@ -167,3 +183,40 @@ class Qwen3VLEngine:
             clean_up_tokenization_spaces=False,
         )[0]
         return clean_model_transcription(generated_text)
+
+    def warmup(self) -> None:
+        """Run a tiny inference before the worker announces readiness."""
+        warmup_image = Image.new("RGB", (224, 224), color="black")
+        started = time.perf_counter()
+        self._generate(warmup_image, max_new_tokens=1)
+        self.torch.cuda.synchronize()
+        print(
+            f"[ocr] Warm-up completed in {time.perf_counter() - started:.2f}s",
+            flush=True,
+        )
+
+    def recognize(self, image: Image.Image) -> str:
+        started = time.perf_counter()
+        self.torch.cuda.synchronize()
+        try:
+            self.torch.cuda.reset_peak_memory_stats()
+        except Exception:
+            pass
+
+        transcription = self._generate(image, max_new_tokens=self.max_new_tokens)
+        self.torch.cuda.synchronize()
+        elapsed = time.perf_counter() - started
+
+        try:
+            peak_reserved_gib = self.torch.cuda.max_memory_reserved() / (1024 ** 3)
+            print(
+                f"[ocr] inference={elapsed:.3f}s "
+                f"peak_reserved={peak_reserved_gib:.2f}GiB",
+                flush=True,
+            )
+        except Exception:
+            # amd-smi remains the source of truth for the competition's sampled
+            # VRAM gate; allocator metrics are only an additional diagnostic.
+            print(f"[ocr] inference={elapsed:.3f}s", flush=True)
+
+        return transcription

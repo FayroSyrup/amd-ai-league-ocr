@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +40,16 @@ def main() -> int:
     socket_file.parent.mkdir(parents=True, exist_ok=True)
     socket_file.unlink(missing_ok=True)
 
+    startup_started = __import__("time").perf_counter()
     print("[worker] Loading OCR model once; startup must remain within 10 minutes...", flush=True)
     engine = Qwen3VLEngine()
-    print("[worker] Model loaded. Listening on the container-local Unix socket.", flush=True)
+    engine.warmup()
+    startup_seconds = __import__("time").perf_counter() - startup_started
+    print(
+        f"[worker] Model loaded and warmed up in {startup_seconds:.2f}s. "
+        "Listening on the container-local Unix socket.",
+        flush=True,
+    )
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(socket_file))

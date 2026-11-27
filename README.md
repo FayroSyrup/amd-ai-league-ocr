@@ -46,6 +46,8 @@ amd-ai-league-ocr/
 │   ├── worker_client.py       # local Unix-socket client
 │   └── start_worker.sh
 ├── tests/
+├── tools/
+│   └── benchmark_samples.py   # ten public sample regression runner
 ├── docs/
 ├── Dockerfile
 ├── requirements.txt
@@ -75,7 +77,7 @@ The challenge brief mandates this exact base image:
 FROM rocm/pytorch:rocm10.0_ubuntu26.04_py3.14_pytorch_release_2.13.0
 ```
 
-The Dockerfile installs the Qwen3-VL Transformers dependencies and downloads the public model into the Hugging Face cache at build time. This moves the multi-gigabyte download out of the container startup window, at the cost of a larger Docker image. Verify the uncompressed size remains at most 60 GiB.
+The Dockerfile installs the Qwen3-VL Transformers dependencies and downloads the public model into the Hugging Face cache at build time. The inference adapter follows the current Hugging Face Qwen3-VL example using `AutoProcessor` and `AutoModelForMultimodalLM`; image pixel limits are configured on the processor image component. This moves the multi-gigabyte download out of the container startup window, at the cost of a larger Docker image. Verify the uncompressed size remains at most 60 GiB.
 
 The package is copied to `/app/app/` and the evaluator entrypoint to `/app/app.py`. This layout is intentional: `python3 /app/app.py` can import `app.contract` from the package directory.
 
@@ -85,7 +87,7 @@ Build only on a Linux environment with Docker access to the mandated ROCm base i
 docker build -t amd-ai-league-ocr:latest .
 ```
 
-The container's main process starts `app.worker`, which loads the model once and listens on a container-local Unix-domain socket. Each evaluator invocation of `/app/app.py` sends one image request to that resident process. This is not an HTTP endpoint and does not expose a network port.
+The container's main process starts `app.worker`, which loads the model once, runs a one-token warm-up, and only then creates its readiness socket. The Docker health check follows that socket so a running container is not reported healthy before inference is ready. Each evaluator invocation of `/app/app.py` sends one image request to that resident process. This is not an HTTP endpoint and does not expose a network port.
 
 **Harness compatibility must be confirmed.** This design assumes the evaluator keeps the submitted container alive between per-image `docker exec` invocations, as implied by the brief's wording. If LabLab's harness starts a fresh container per image, overrides the container command, or does not permit a resident local worker, this architecture must be adapted with organizer guidance.
 
@@ -104,5 +106,7 @@ The container's main process starts `app.worker`, which loads the model once and
 - Startup <= 10 minutes, per-image inference <= 30 seconds, all ten images <= 10 minutes.
 - Uncompressed image size <= 60 GiB.
 - Hidden-set accuracy has not been measured by local unit tests.
+
+The ten public examples can be checked after copying the separate sample bundle to `/app/samples` with `python3 /opt/ocr-tools/benchmark_samples.py`. This is a public-sample regression check, not hidden-set evaluation.
 
 See [docs/evaluation.md](docs/evaluation.md) and [docs/architecture.md](docs/architecture.md).

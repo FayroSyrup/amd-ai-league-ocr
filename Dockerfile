@@ -32,3 +32,7 @@ RUN chmod +x /app/app/start_worker.sh
 # The resident worker loads the model once. The evaluator invokes
 # `python3 /app/app.py --input-image ...` in the already-running container.
 CMD ["/bin/bash", "/app/app/start_worker.sh"]
+
+# Readiness becomes healthy only after the resident model has loaded and warmed up.
+HEALTHCHECK --interval=5s --timeout=2s --start-period=10m --retries=3 CMD test -S /tmp/ocr_worker.sock || exit 1
+COPY tools/benchmark_samples.py /opt/ocr-tools/benchmark_samples.py

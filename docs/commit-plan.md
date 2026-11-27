@@ -18,3 +18,9 @@ Planned commits:
 6. `docs: document architecture and evaluation requirements`
 
 Do not use commit messages claiming GPU validation, hidden-set accuracy, or submission until those checks have actually been completed.
+
+Follow-up review fix (after the initial seven commits):
+
+```text
+fix: align Qwen3-VL input and warm up resident worker
+```
