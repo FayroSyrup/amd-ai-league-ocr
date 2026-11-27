@@ -1,7 +1,8 @@
-# Install into the mandated ROCm PyTorch 2.13.0 / Python 3.14 container.
-# Do not add torch/torchvision here: the official base image supplies PyTorch.
-# Qwen3-VL is supported by current Transformers; confirm the selected version
-# against the exact challenge image before freezing the final dependency lock.
-transformers>=5.0.0
+# The mandatory ROCm/PyTorch base image supplies torch and Pillow.
+# Version aligned with AMD's ROCm AI Playbook example for ROCm 10.0.
+transformers==5.10.1
 accelerate>=1.0.0
 safetensors>=0.4.5
+sentencepiece>=0.2.0
+protobuf>=5.0.0
+huggingface_hub>=0.30.0
